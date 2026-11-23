@@ -1,4 +1,4 @@
-# Tavşanın Mutfağı · Sunucu
+# GlotKids · Sunucu
 
 Node.js + TypeScript + Fastify + **PostgreSQL** (`pg`; geliştirmede gömülü Postgres). İki kitleye hizmet eder:
 

@@ -1,4 +1,4 @@
-# Tavşanın Mutfağı · Sunucu — çalışma notları
+# GlotKids · Sunucu — çalışma notları
 
 Projenin bütün kararları ve kuralları uygulamanın klasöründe:
 **`../loplop/CLAUDE.md`** — bu klasörde çalışırken de önce onu oku.

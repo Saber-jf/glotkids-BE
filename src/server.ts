@@ -1,5 +1,5 @@
 /**
- * Tavşanın Mutfağı — server.
+ * GlotKids — server.
  *
  * Two audiences, one process:
  *   the PANEL   edits a draft: words and their recordings, word sets, games,

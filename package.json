@@ -1,7 +1,7 @@
 {
   "name": "loplop-server",
   "version": "0.1.0",
-  "description": "Tavşanın Mutfağı — sunucu (yönetim paneli için içerik, medya ve yapay zekâ geçitleri; PostgreSQL)",
+  "description": "GlotKids — sunucu (yönetim paneli için içerik, medya ve yapay zekâ geçitleri; PostgreSQL)",
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js",
