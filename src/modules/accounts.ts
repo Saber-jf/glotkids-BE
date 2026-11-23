@@ -32,7 +32,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import { config } from "../config.js";
 import { all, one, run, tx } from "../storage/sql.js";
-import { accountsOn, AuthApiError, deleteUser, ensureUser, getUser, listUsers, MIN_PASSWORD, setBanned, setPassword,
+import { accountsOn, AuthApiError, liveProviders, deleteUser, ensureUser, getUser, listUsers, MIN_PASSWORD, setBanned, setPassword,
          type AuthUser, type Who } from "../storage/supabase.js";
 import { callerOf, ownerOf } from "./auth.js";
 
@@ -126,8 +126,9 @@ const emailOk = z.string().trim().toLowerCase().email().max(200);
 
 export async function accountRoutes(app: FastifyInstance) {
   /* how to sign in: public, the panel and the app read it before anyone has */
+  /* only the ways switched on in Supabase too (`liveProviders`) */
   app.get("/app/auth", async () => accountsOn()
-    ? { enabled: true, url: config.supabase.url, anonKey: config.supabase.anonKey, providers: config.authProviders }
+    ? { enabled: true, url: config.supabase.url, anonKey: config.supabase.anonKey, providers: await liveProviders() }
     : { enabled: false, url: null, anonKey: null, providers: [] });
 
   /* ── the parent's own account ── */

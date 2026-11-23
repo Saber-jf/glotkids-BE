@@ -35,6 +35,8 @@ export interface FakeSupabase {
   users: Map<string, FakeUser>;
   /** a session for this e-mail, as a sign-in would give (makes the account if needed) */
   signIn(email: string, provider?: string): Promise<{ access_token: string; refresh_token: string }>;
+  /** which sign-in ways are switched on (`/auth/v1/settings`); a test may turn one off */
+  external: Record<string, boolean>;
   close(): Promise<void>;
 }
 
@@ -48,6 +50,7 @@ export async function startFakeSupabase(opts: { port?: number; log?: (m: string)
   const refresh = new Map<string, string>();          /* refresh token -> user id */
   const authCodes = new Map<string, { user: string; challenge: string; method: string }>();
   let url = "";
+  const external: Record<string, boolean> = { email: true, google: true, apple: true };
 
   const byEmail = (email: string) => [...users.values()].find((u) => u.email === email.toLowerCase());
   const make = (email: string, provider = "email"): FakeUser => {
@@ -94,7 +97,7 @@ export async function startFakeSupabase(opts: { port?: number; log?: (m: string)
     const p = u.pathname;
     if (req.method === "OPTIONS") return send(res, 204);
     if (p === "/auth/v1/.well-known/jwks.json") return send(res, 200, { keys: [jwk] });
-    if (p === "/auth/v1/settings") return send(res, 200, { external: { email: true, google: true, apple: true }, disable_signup: false });
+    if (p === "/auth/v1/settings") return send(res, 200, { external, disable_signup: false });
     /* Google/Apple in a browser: back at once, signed in as <provider>.user@ornek.test (or login_hint) */
     if (p === "/auth/v1/authorize") {
       const provider = u.searchParams.get("provider") ?? "google";
@@ -212,7 +215,7 @@ export async function startFakeSupabase(opts: { port?: number; log?: (m: string)
   const addr = server.address();
   url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : opts.port}`;
   return {
-    url, anonKey, serviceKey, codes, users,
+    url, anonKey, serviceKey, codes, users, external,
     signIn: async (email, provider = "email") => session(byEmail(email) ?? make(email, provider)),
     close: () => new Promise<void>((ok) => server.close(() => ok())),
   };

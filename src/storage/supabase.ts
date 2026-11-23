@@ -20,6 +20,33 @@ import { config } from "../config.js";
 
 export const accountsOn = () => !!config.supabase.url;
 
+/*
+ * THE SIGN-IN WAYS THAT WORK NOW (2026-11-20). `AUTH_PROVIDERS` says which
+ * buttons may be shown; Supabase says which providers are switched on
+ * (`/auth/v1/settings`, public with the anon key). A button for a provider
+ * not yet set up in Supabase only fails when pressed -- so the list given to
+ * the app and the panel is the two together. Asked at most once a minute;
+ * Supabase away: the configured list, as before.
+ */
+let live: { at: number; list: string[] } | null = null;
+const LIVE_MS = 60_000;
+export async function liveProviders(now = Date.now()): Promise<string[]> {
+  const want = config.authProviders;
+  if (!accountsOn()) return [];
+  if (live && now - live.at < LIVE_MS) return live.list;
+  try {
+    const r = await fetch(`${config.supabase.url}/auth/v1/settings`, {
+      headers: { apikey: config.supabase.anonKey }, signal: AbortSignal.timeout(5_000) });
+    if (!r.ok) return want;
+    const on = ((await r.json()) as { external?: Record<string, boolean> }).external ?? {};
+    const list = want.filter((p) => on[p] === true);
+    live = { at: now, list };
+    return list;
+  } catch { return want; }
+}
+/** tests: forget the remembered answer */
+export const forgetLiveProviders = () => { live = null; };
+
 /** a signed-in person, as the token says */
 export interface Who {
   id: string;

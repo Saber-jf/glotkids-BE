@@ -30,6 +30,7 @@ process.env.NODE_ENV = "test";
 const { openDb, closeDb } = await import("../src/storage/sql.js");
 const files = await import("../src/storage/files.js");
 const { buildApp } = await import("../src/app.js");
+const { forgetLiveProviders } = await import("../src/storage/supabase.js");
 
 let fail = 0;
 const ok = (what: string, cond: boolean, note = "") => {
@@ -61,6 +62,12 @@ section("1 · nasıl girilir (herkese açık)");
   ok("hesaplar açık, adres, açık anahtar, yöntemler", r.status === 200 && r.body.enabled === true && r.body.url === fake.url
      && r.body.anonKey === fake.anonKey && r.body.providers.join() === "email,google,apple");
   ok("servis anahtarı hiçbir yerde dönmez", !JSON.stringify(r.body).includes(fake.serviceKey));
+  /* a way not switched on in Supabase is not offered: its button would only fail */
+  fake.external.google = false; fake.external.apple = false; forgetLiveProviders();
+  const off = await j("GET", "/api/app/auth");
+  ok("Supabase'te kapalı Google/Apple listede yok", off.body.providers.join() === "email");
+  fake.external.google = true; fake.external.apple = true; forgetLiveProviders();
+  ok("açılınca geri gelir", (await j("GET", "/api/app/auth")).body.providers.join() === "email,google,apple");
 }
 
 section("2 · panel kapısı");
