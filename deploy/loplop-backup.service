@@ -10,4 +10,6 @@ EnvironmentFile=/etc/loplop/server.env
 Environment=DATA_DIR=/var/lib/loplop
 ExecStart=/usr/bin/npx tsx tools/backup.ts --out /var/backups/loplop
 # off-site copy (configure rclone once as the loplop user):
-ExecStartPost=/bin/sh -c 'rclone copy /var/backups/loplop yedek-uzak:loplop --include "*.enc" && find /var/backups/loplop -name "*.enc" -mtime +14 -delete'
+# a deleted account leaves the backups within 30 days (the privacy policy):
+# remote sets older than 30 days go, local ones after 14
+ExecStartPost=/bin/sh -c 'rclone copy /var/backups/loplop yedek-uzak:loplop --include "*.enc" && rclone delete yedek-uzak:loplop --include "*.enc" --min-age 30d && find /var/backups/loplop -name "*.enc" -mtime +14 -delete'

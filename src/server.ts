@@ -65,3 +65,12 @@ const lost = await markInterruptedJobs();
 if (lost) log(`${lost} ücretli iş yarıda kaldı: durumu "belirsiz" yapıldı (otomatik tekrar gönderilmez)`);
 
 await app.listen({ port: config.port, host: config.host });
+
+/* Apple revocations that failed when their account was deleted: tried again now and every hour */
+{
+  const { retryApple } = await import("./modules/apple.js");
+  const again = () => retryApple().then((n) => { if (n) log(`${n} Apple girişi iptal edildi (bekleyenler)`); },
+                                        (e) => app.log.warn(`Apple iptalleri denenemedi: ${e}`));
+  void again();
+  setInterval(again, 60 * 60 * 1000).unref();
+}

@@ -682,6 +682,40 @@ export const MIGRATIONS: string[] = [
   CREATE UNIQUE INDEX song_videos_op ON song_videos(op) WHERE op IS NOT NULL;
   CREATE INDEX song_videos_position ON song_videos(position);
   `,
+  /* 8 (2026-11-27): THE GAMES' ANSWERS, KEPT WITH A PARENT'S ACCOUNT -- the
+     phone's answer record (`../loplop/src/core/evidence.ts`: which question,
+     first choice right, help shown; a random profile id, no name, no age),
+     so the parent's area and where the child is come back on another phone.
+     Beside the progress backup, the same way: one per account, a version at
+     a time; it goes with the account. */
+  `
+  CREATE TABLE evidence_backups (
+    user_id    TEXT PRIMARY KEY REFERENCES accounts(user_id) ON DELETE CASCADE,
+    data       TEXT NOT NULL CHECK (json_typeof(data::json) = 'object'),
+    schema     INTEGER NOT NULL,
+    rev        INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL,
+    device     TEXT NOT NULL DEFAULT '',
+    updated_at BIGINT NOT NULL
+  );
+  `,
+  /* 9 (2026-11-27): SIGN IN WITH APPLE, REVOCABLE. An account deleted must
+     have its Apple sign-in revoked (Apple's rule): the refresh token Apple
+     gives for a parent's first sign-in is kept, ENCRYPTED, by account. Not
+     tied to the account row: a revocation that fails when the account is
+     deleted is tried again later, and the row goes once it succeeds. `sub`
+     is Apple's id for the person (its notifications name it). */
+  `
+  CREATE TABLE apple_tokens (
+    user_id    TEXT PRIMARY KEY,
+    sub        TEXT NOT NULL,
+    token      TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    tries      INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX apple_tokens_sub ON apple_tokens(sub);
+  `,
 ];
 
 /** the schema this code brings a database to; a backup of a later one is not restored here */
@@ -690,7 +724,7 @@ export const SCHEMA_LATEST = MIGRATIONS.length;
 /** the tables, parents before children: the order a copy is written in */
 export const TABLES = ["meta", "assets", "words", "word_audio", "sets", "set_words", "capabilities", "games", "categories",
   "releases", "channels", "documents", "document_history", "jobs", "packs", "road_slides", "mascots", "songs",
-  "admins", "accounts", "progress_backups", "audit", "fonts", "palettes", "song_videos"] as const;
+  "admins", "accounts", "progress_backups", "audit", "fonts", "palettes", "song_videos", "evidence_backups", "apple_tokens"] as const;
 /** the tables whose id the database counts: after a copy, the counter goes past the copied ids */
 export const IDENTITY = ["releases", "document_history", "audit"] as const;
 /**
@@ -699,7 +733,7 @@ export const IDENTITY = ["releases", "document_history", "audit"] as const;
  * A new table gets a line here (and in TABLES).
  */
 export const TABLE_SINCE: Partial<Record<(typeof TABLES)[number], number>> = {
-  admins: 4, accounts: 4, progress_backups: 4, audit: 4, fonts: 5, palettes: 6, song_videos: 7,
+  admins: 4, accounts: 4, progress_backups: 4, audit: 4, fonts: 5, palettes: 6, song_videos: 7, evidence_backups: 8, apple_tokens: 9,
 };
 
 /** the lock a running server holds for as long as it runs (`owner.ts`); the migrations' is WRITER_LOCK + 1 */

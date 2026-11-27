@@ -90,7 +90,7 @@ erişilir — ayrıca `ADMIN_TOKEN` ister.
   anlık görüntünün andığı **bütün dosyalarla aynı sette**; Supabase'in kendi
   yedekleri (ücretli planlarda) satırları tutar ama dosyaları tutmaz; yedek sürerken çöp
   toplama durur (`.gc-hold`). Set AES-256 ile şifrelenir; `rclone` sunucu
-  dışına taşır, yerelde 14 gün tutulur.
+  dışına taşır, yerelde 14 gün, uzakta **30 gün** tutulur (2026-11-27: gizlilik politikası silinen hesabın verisinin 30 gün içinde gittiğini söylüyor; daha uzun saklanan yedek bu sözü bozar).
 - **Eksik set yedek değildir** (2026-10-19): veritabanının andığı bir dosya
   diskte yoksa (ya da başka bir hata olursa) komut hata koduyla biter, klasör
   `…-EKSIK` adını ve `YEDEK.json`'da `complete: false` taşır, şifrelenmez ve

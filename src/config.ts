@@ -3,7 +3,7 @@
  * exists; the AI keys can also be entered from the panel, which stores them in
  * `data/secrets.json` -- never sent back out.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 /* never in a test: a test server gets exactly what the test hands it, and a
@@ -83,6 +83,29 @@ export const config = {
     serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY ?? "",
     jwtSecret: process.env.SUPABASE_JWT_SECRET ?? "",
   },
+  /**
+   * SIGN IN WITH APPLE, the server's half (2026-11-27; `modules/apple.ts`):
+   * an account deleted must have its Apple sign-in revoked (Apple's rule),
+   * and Apple tells us when someone stops using their Apple ID with the app.
+   * Unset: nothing is kept or revoked, deleting still works (and says so in
+   * the log).
+   *   APPLE_TEAM_ID         the developer team (47C334PP77)
+   *   APPLE_KEY_ID          the key's id (Apple Developer → Keys, "Sign in with Apple")
+   *   APPLE_PRIVATE_KEY     the .p8 file's text (newlines as \n) -- or
+   *   APPLE_PRIVATE_KEY_FILE  a path to the .p8 file
+   *   APPLE_CLIENT_ID       the app's bundle id (com.imtiyaz.glotkids)
+   *   APPLE_TOKEN_SECRET    encrypts the kept tokens at rest (openssl rand -hex 32)
+   */
+  apple: {
+    teamId: process.env.APPLE_TEAM_ID ?? "",
+    keyId: process.env.APPLE_KEY_ID ?? "",
+    privateKey: (process.env.APPLE_PRIVATE_KEY ?? (process.env.APPLE_PRIVATE_KEY_FILE && existsSync(process.env.APPLE_PRIVATE_KEY_FILE)
+      ? readFileSync(process.env.APPLE_PRIVATE_KEY_FILE, "utf8") : "")).replace(/\\n/g, "\n"),
+    clientId: process.env.APPLE_CLIENT_ID ?? "com.imtiyaz.glotkids",
+    tokenSecret: process.env.APPLE_TOKEN_SECRET ?? "",
+    /** Apple's address; the tests point it at a fake */
+    base: (process.env.APPLE_AUTH_URL ?? "https://appleid.apple.com").replace(/\/+$/, ""),
+  },
   /** the panel's first administrators, by e-mail (comma separated): added at every start, never removed */
   adminEmails: (process.env.ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean),
   /** the sign-in buttons the panel and the app show: email (a code by e-mail), google, apple */
@@ -96,5 +119,12 @@ if (process.env.NODE_ENV === "production" && !config.databaseUrl)
 
 /* accounts half set up would let people sign in and then fail at the first
    thing they do (and an account could not be deleted, which a store requires) */
+/* Apple half set up: tokens kept that could never be revoked, or never kept */
+{
+  const a = config.apple, set = [a.teamId, a.keyId, a.privateKey, a.tokenSecret].filter(Boolean).length;
+  if (set > 0 && set < 4)
+    throw new Error("Apple ile giriş yarım kurulmuş: APPLE_TEAM_ID, APPLE_KEY_ID, APPLE_PRIVATE_KEY(_FILE) ve APPLE_TOKEN_SECRET birlikte verilmeli.");
+  if (a.tokenSecret && a.tokenSecret.length < 32) throw new Error("APPLE_TOKEN_SECRET en az 32 karakter olmalı (openssl rand -hex 32).");
+}
 if (config.supabase.url && (!config.supabase.anonKey || !config.supabase.serviceKey))
   throw new Error("SUPABASE_URL verilmiş ama SUPABASE_ANON_KEY ya da SUPABASE_SERVICE_ROLE_KEY yok: hesaplar yarım kurulamaz.");

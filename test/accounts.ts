@@ -10,10 +10,48 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SignJWT } from "jose";
+import { createServer } from "node:http";
+import { generateKeyPairSync } from "node:crypto";
+import { SignJWT, exportJWK, generateKeyPair, importSPKI, jwtVerify } from "jose";
 import { startFakeSupabase } from "../tools/fake-supabase.js";
 
 const fake = await startFakeSupabase();
+
+/* a FAKE Apple (2026-11-27): trades codes for refresh tokens, takes revocations
+   (or refuses them while `down`), publishes the key its notices are signed with */
+const team = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const teamPem = team.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+const teamPub = await importSPKI(team.publicKey.export({ type: "spki", format: "pem" }).toString(), "ES256");
+const appleSign = await generateKeyPair("RS256");
+const appleJwk = { ...(await exportJWK(appleSign.publicKey)), kid: "apple-test", alg: "RS256", use: "sig" };
+const appleSeen = { revoked: [] as string[], secretsOk: 0, down: false };
+const appleSrv = createServer(async (req, res) => {
+  let raw = ""; for await (const c of req) raw += c;
+  const f = new URLSearchParams(raw);
+  const send = (s: number, b: unknown) => { res.writeHead(s, { "Content-Type": "application/json" }); res.end(JSON.stringify(b)); };
+  if (req.url === "/auth/keys") return send(200, { keys: [appleJwk] });
+  try {
+    const { protectedHeader, payload } = await jwtVerify(f.get("client_secret") ?? "", teamPub, { audience: "https://appleid.apple.com" });
+    if (protectedHeader.kid === "KEY123" && payload.iss === "TEAM123" && payload.sub === "com.imtiyaz.glotkids") appleSeen.secretsOk++;
+  } catch { return send(400, { error: "invalid_client" }); }
+  if (req.url === "/auth/token") {
+    const code = f.get("code") ?? "";
+    if (!code.startsWith("good")) return send(400, { error: "invalid_grant" });
+    const idt = `e30.${Buffer.from(JSON.stringify({ sub: `apple-${code}` })).toString("base64url")}.x`;
+    return send(200, { refresh_token: `rt-${code}`, id_token: idt, access_token: "a", token_type: "Bearer" });
+  }
+  if (req.url === "/auth/revoke") {
+    if (appleSeen.down) return send(503, { error: "down" });
+    appleSeen.revoked.push(f.get("token") ?? "");
+    return send(200, {});
+  }
+  send(404, {});
+});
+await new Promise<void>((r) => appleSrv.listen(0, "127.0.0.1", () => r()));
+const appleUrl = `http://127.0.0.1:${(appleSrv.address() as { port: number }).port}`;
+const notice = (type: string, sub: string, key = appleSign.privateKey) =>
+  new SignJWT({ events: JSON.stringify({ type, sub, event_time: Date.now() }) }).setProtectedHeader({ alg: "RS256", kid: "apple-test" })
+    .setIssuer("https://appleid.apple.com").setAudience("com.imtiyaz.glotkids").setIssuedAt().setExpirationTime("5m").sign(key);
 const data = mkdtempSync(path.join(tmpdir(), "loplop-accounts-"));
 const HS = "test-legacy-jwt-secret-0123456789abcdef";
 Object.assign(process.env, {
@@ -21,13 +59,15 @@ Object.assign(process.env, {
   ADMIN_TOKEN: "MACHINE_KEY_FOR_THE_TESTS_0123456789",
   SUPABASE_URL: fake.url, SUPABASE_ANON_KEY: fake.anonKey, SUPABASE_SERVICE_ROLE_KEY: fake.serviceKey,
   SUPABASE_JWT_SECRET: HS, ADMIN_EMAILS: "boss@ornek.test", AUTH_PROVIDERS: "email,google,apple",
+  APPLE_TEAM_ID: "TEAM123", APPLE_KEY_ID: "KEY123", APPLE_PRIVATE_KEY: teamPem.replace(/\n/g, "\\n"),
+  APPLE_TOKEN_SECRET: "test-apple-token-secret-0123456789abcdef", APPLE_AUTH_URL: appleUrl,
 });
 const { testDatabase } = await import("./testdb.js");
 const tdb = await testDatabase("accounts");
 process.env.DATABASE_URL = tdb.url;
 process.env.NODE_ENV = "test";
 
-const { openDb, closeDb } = await import("../src/storage/sql.js");
+const { openDb, closeDb, one } = await import("../src/storage/sql.js");
 const files = await import("../src/storage/files.js");
 const { buildApp } = await import("../src/app.js");
 const { forgetLiveProviders } = await import("../src/storage/supabase.js");
@@ -166,6 +206,74 @@ let parentId = "";
   ok("çok büyük belge: 413", (await j("PUT", "/api/me/progress", parent,
     { rev: 2, data: { schema: 1, profiles: [{ big: "x".repeat(600 * 1024) }] } })).status === 413);
   ok("ebeveynin token'ı paneli açmaz", (await j("GET", "/api/users", parent)).status === 403);
+  /* the games' answers, beside the progress (2026-11-27) */
+  ok("cevap kaydı yok: 404", (await j("GET", "/api/me/evidence", parent)).status === 404);
+  const ev = (n: number) => ({ schema: 1, since: 1,
+    sessions: [{ id: "s1", p: "p-1", cat: "kitchen", game: "pop", stop: null, kind: "practice", startedAt: 10, endedAt: 20, end: "done", lang: "tr", cv: "" }],
+    answers: Array.from({ length: n }, (_, i) => ({ id: `s1:${i}`, s: "s1", p: "p-1", t: 10 + i, cat: "kitchen", game: "pop", kind: "practice",
+      word: "apple", proof: "word", first: true, helped: false, revealed: false, audible: true, eligible: true })) });
+  const e1 = await j("PUT", "/api/me/evidence", parent, { rev: null, data: ev(2), device: "iPhone" });
+  ok("ilk cevap kaydı: rev 1", e1.status === 200 && e1.body.rev === 1);
+  ok("eski sürümden yazım: 409", (await j("PUT", "/api/me/evidence", parent, { rev: null, data: ev(1) })).status === 409);
+  ok("doğru sürümden: rev 2", (await j("PUT", "/api/me/evidence", parent, { rev: 1, data: ev(3) })).body.rev === 2);
+  const eg = await j("GET", "/api/me/evidence", parent);
+  ok("okunur", eg.body.rev === 2 && eg.body.data.answers.length === 3);
+  ok("bozuk kayıt: 400", (await j("PUT", "/api/me/evidence", parent, { rev: 2, data: { schema: 1, answers: "x" } })).status === 400);
+  ok("çok uzun liste: 400", (await j("PUT", "/api/me/evidence", parent, { rev: 2, data: ev(6001) })).status === 400);
+  const me2 = await j("GET", "/api/me", parent);
+  ok("/api/me cevap kaydını da söyler", me2.body.evidence?.rev === 2);
+}
+
+section("4c · Apple ile giriş: saklanır, silmede iptal edilir, Apple'ın bildirimleri");
+{
+  const { retryApple } = await import("../src/modules/apple.js");
+  const elma = await tokenOf("elma@ornek.test", "apple");
+  ok("bozuk kod: Apple reddeder (502), hiçbir şey saklanmaz", (await j("POST", "/api/me/apple", elma, { code: "bad-code-123" })).status === 502);
+  const k = await j("POST", "/api/me/apple", elma, { code: "good-code-elma" });
+  ok("Apple'ın tek kullanımlık kodu değiştirilip saklanır", k.status === 200 && k.body.kept === true && appleSeen.secretsOk >= 1);
+  const me = await j("GET", "/api/me", elma);
+  ok("/api/me Apple bağlantısının saklı olduğunu söyler", me.body.appleKept === true);
+  const row = await one<{ token: string; sub: string }>("SELECT token, sub FROM apple_tokens WHERE user_id = ?", me.body.id);
+  ok("belirteç şifreli saklanır, Apple kimliğiyle", !!row && !row.token.includes("rt-good") && row.sub === "apple-good-code-elma");
+  const del = await j("DELETE", "/api/me", elma);
+  ok("uygulamadan silmede önce Apple girişi iptal edilir", del.status === 200 && appleSeen.revoked.includes("rt-good-code-elma"));
+  ok("iptalden sonra saklanan belirteç kalmaz", !(await one("SELECT user_id FROM apple_tokens WHERE user_id = ?", me.body.id)));
+  const trail = JSON.stringify((await j("GET", "/api/audit", boss)).body);
+  ok("işlem kaydı: 'Apple girişi iptal edildi', e-posta yok", trail.includes("Apple girişi iptal edildi") && !trail.includes("elma@ornek.test"));
+
+  /* Apple away when the panel deletes: the account goes, the revocation waits and is retried */
+  const armut = await tokenOf("armut@ornek.test", "apple");
+  await j("POST", "/api/me/apple", armut, { code: "good-code-armut" });
+  const armutId = (await j("GET", "/api/me", armut)).body.id;
+  appleSeen.down = true;
+  const pd = await j("DELETE", `/api/users/${armutId}`, boss);
+  ok("Apple ulaşılamazken panel silmesi yine olur, iptal bekler", pd.status === 200 && pd.body.apple === "pending"
+     && !!(await one("SELECT user_id FROM apple_tokens WHERE user_id = ?", armutId)));
+  appleSeen.down = false;
+  ok("bekleyen iptal yeniden denenir ve biter", (await retryApple()) === 1 && appleSeen.revoked.includes("rt-good-code-armut")
+     && !(await one("SELECT user_id FROM apple_tokens WHERE user_id = ?", armutId)));
+
+  /* Apple's notices */
+  const kiraz = await tokenOf("kiraz@ornek.test", "apple");
+  await j("POST", "/api/me/apple", kiraz, { code: "good-code-kiraz" });
+  const kirazId = (await j("GET", "/api/me", kiraz)).body.id;
+  const forged = await generateKeyPair("RS256");
+  ok("Apple'ın imzası olmayan bildirim reddedilir", (await j("POST", "/api/app/apple/notify", undefined,
+     { payload: await notice("account-delete", "apple-good-code-kiraz", forged.privateKey) })).status === 400
+     && fake.users.has(kirazId));
+  const cr = await j("POST", "/api/app/apple/notify", undefined, { payload: await notice("consent-revoked", "apple-good-code-kiraz") });
+  ok("'Apple ile girişi durdurdu': belirteç gider, hesap kalır", cr.status === 200 && fake.users.has(kirazId)
+     && !(await one("SELECT user_id FROM apple_tokens WHERE user_id = ?", kirazId)));
+  const incir = await tokenOf("incir@ornek.test", "apple");
+  await j("POST", "/api/me/apple", incir, { code: "good-code-incir" });
+  const incirId = (await j("GET", "/api/me", incir)).body.id;
+  await j("PUT", "/api/me/progress", incir, { rev: null, data: { schema: 1, active: "a", profiles: [] } });
+  const ad = await j("POST", "/api/app/apple/notify", undefined, { payload: await notice("account-delete", "apple-good-code-incir") });
+  ok("'Apple kimliği silindi': hesap ve yedeği gider, e-posta kayıtta kalmaz", ad.status === 200 && !fake.users.has(incirId)
+     && !(await one("SELECT user_id FROM progress_backups WHERE user_id = ?", incirId))
+     && !JSON.stringify((await j("GET", "/api/audit", boss)).body).includes("incir@ornek.test"));
+  ok("tanınmayan kişi için bildirim sessizce kabul edilir", (await j("POST", "/api/app/apple/notify", undefined,
+     { payload: await notice("account-delete", "apple-nobody") })).status === 200);
 }
 
 section("5 · kullanıcı yönetimi");
@@ -174,6 +282,7 @@ section("5 · kullanıcı yönetimi");
   const anne = l.body.users?.find((u: { email: string }) => u.email === "anne@ornek.test");
   ok("liste: hesaplar, toplam, yedek özeti", l.status === 200 && l.body.total >= 3 && anne?.backup?.rev === 2
      && anne.backup.summary.profiles[0].stops === 2 && anne.backup.summary.profiles[0].words === 1, JSON.stringify(anne ?? l.body).slice(0, 200));
+  ok("liste: cevap kaydı özeti (cevap, oturum)", anne?.evidence?.summary?.answers === 3 && anne.evidence.summary.sessions === 1 && anne.evidence.summary.profiles === 1);
   ok("yönetici işaretli", l.body.users.find((u: { email: string }) => u.email === "boss@ornek.test")?.admin === true);
   const s = await j("GET", "/api/users?q=anne", boss);
   ok("arama", s.body.users.length === 1 && s.body.users[0].email === "anne@ornek.test");
@@ -188,14 +297,17 @@ section("5 · kullanıcı yönetimi");
   ok("kendini engelleyemez", (await j("POST", `/api/users/${bossId}/ban`, boss, { banned: true })).status === 400);
   const d = await j("GET", `/api/users/${parentId}`, boss);
   ok("ayrıntı: işlem kaydıyla", d.status === 200 && d.body.events.some((e: { action: string }) => e.action === "account.ban"));
-  ok("yedeği sil", (await j("DELETE", `/api/users/${parentId}/progress`, boss)).body.deleted === true
-     && (await j("GET", "/api/me/progress", parent)).status === 404);
+  ok("yedeği sil: ilerleme ve cevap kaydı birlikte", (await j("DELETE", `/api/users/${parentId}/progress`, boss)).body.deleted === true
+     && (await j("GET", "/api/me/progress", parent)).status === 404 && (await j("GET", "/api/me/evidence", parent)).status === 404);
   const admin2 = await j("POST", "/api/admins", boss, { email: "ikinci@ornek.test" });
   const id2 = [...fake.users.values()].find((u) => u.email === "ikinci@ornek.test")!.id;
   ok("yönetici olan hesap kullanıcılardan silinmez (409)", admin2.status === 201 && (await j("DELETE", `/api/users/${id2}`, boss)).status === 409);
   const del = await j("DELETE", `/api/users/${parentId}`, boss);
   ok("hesap silinir: Supabase'ten ve buradan", del.status === 200 && !fake.users.has(parentId)
      && (await j("GET", `/api/users/${parentId}`, boss)).status === 404);
+  const trail = JSON.stringify((await j("GET", "/api/audit", boss)).body);
+  ok("silinen hesabın e-postası işlem kaydında kalmaz (engelleme satırları dahil)", !trail.includes("anne@ornek.test")
+     && trail.includes(parentId));
 }
 
 section("6 · uygulamadan hesabı silmek");
@@ -204,8 +316,11 @@ section("6 · uygulamadan hesabı silmek");
   const me = await j("GET", "/api/me", dad);
   ok("Google ile giren ebeveyn", me.body.provider === "google");
   await j("PUT", "/api/me/progress", dad, { rev: null, data: { schema: 1, active: "a", profiles: [] } });
+  await j("PUT", "/api/me/evidence", dad, { rev: null, data: { schema: 1, since: 1, sessions: [], answers: [] } });
   const del = await j("DELETE", "/api/me", dad);
-  ok("kendi hesabını siler: hesap ve yedek gider", del.status === 200 && !fake.users.has(me.body.id));
+  const left = await one<{ n: number }>("SELECT COUNT(*) AS n FROM evidence_backups WHERE user_id = ?", me.body.id);
+  ok("kendi hesabını siler: hesap, ilerleme ve cevap kaydı gider", del.status === 200 && !fake.users.has(me.body.id) && left?.n === 0);
+  ok("e-postası işlem kaydında kalmaz", !JSON.stringify((await j("GET", "/api/audit", boss)).body).includes("baba@ornek.test"));
   const l = await j("GET", "/api/users?q=baba", boss);
   ok("listede yok", l.body.users.length === 0);
   ok("yönetici uygulamadan kendi hesabını silemez (409)", (await j("DELETE", "/api/me", boss)).body?.code === "IS_ADMIN");
@@ -216,7 +331,7 @@ section("7 · işlem kaydı");
   const a = await j("GET", "/api/audit", boss);
   const acts = a.body.map((e: { action: string; actor: string }) => `${e.actor}:${e.action}`);
   for (const want of ["ADMIN_EMAILS:admin.add", "boss@ornek.test:admin.add", "boss@ornek.test:admin.remove", "boss@ornek.test:account.ban",
-                      "boss@ornek.test:account.unban", "boss@ornek.test:progress.delete", "boss@ornek.test:account.delete", "baba@ornek.test:account.delete"])
+                      "boss@ornek.test:account.unban", "boss@ornek.test:progress.delete", "boss@ornek.test:account.delete", "silinmiş hesap:account.delete"])
     ok(`kayıtta: ${want}`, acts.includes(want));
 }
 
@@ -224,6 +339,7 @@ await app.close();
 await closeDb();
 await tdb.drop();
 await fake.close();
+appleSrv.close();
 clearInterval(keepAlive);
 console.log(fail ? `\nhesaplar: ${fail} HATA` : "\nhesaplar: hepsi gecti");
 process.exit(fail ? 1 : 0);

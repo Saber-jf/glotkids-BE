@@ -13,7 +13,10 @@
  *               it survives a lost phone and continues on another. The phone
  *               merges; here it is stored whole, a version (`rev`) at a time:
  *               a write based on an older version is refused with the current
- *               one, never overwrites it.
+ *               one, never overwrites it. The games' ANSWERS (the phone's
+ *               answer record, `../loplop/src/core/evidence.ts`) are kept
+ *               beside it the same way (2026-11-27): the parent's area reads
+ *               them; nothing here reads them for anything else.
  *   USERS       the panel's list of every account (Supabase's), with what
  *               this server knows of each; ban, unban, delete, forget the
  *               progress. Deleting an account in the app is the same delete
@@ -22,10 +25,12 @@
  *
  *   app    GET /api/app/auth                          (public: how to sign in)
  *          GET /api/me · DELETE /api/me
- *          GET/PUT /api/me/progress
+ *          GET/PUT /api/me/progress · GET/PUT /api/me/evidence
+ *          POST /api/me/apple (Apple's one-time code, kept to revoke later)
+ *          POST /api/app/apple/notify (public: Apple's own notices, `apple.ts`)
  *   admin  GET /api/admins · POST /api/admins · DELETE /api/admins/:email
  *          GET /api/users · GET/DELETE /api/users/:id
- *          POST /api/users/:id/ban · DELETE /api/users/:id/progress
+ *          POST /api/users/:id/ban · DELETE /api/users/:id/progress (both backups)
  *          GET /api/audit
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
@@ -35,6 +40,7 @@ import { all, one, run, tx } from "../storage/sql.js";
 import { accountsOn, AuthApiError, liveProviders, deleteUser, ensureUser, getUser, listUsers, MIN_PASSWORD, setBanned, setPassword,
          type AuthUser, type Who } from "../storage/supabase.js";
 import { callerOf, ownerOf } from "./auth.js";
+import { AppleError, appleKept, forgetApple, keepApple, readNotice, revokeApple } from "./apple.js";
 
 /* ── admins ───────────────────────────────────────────────────────────────── */
 
@@ -78,6 +84,39 @@ export async function audit(actor: string, action: string, target: string, detai
   await run("INSERT INTO audit(at, actor, action, target, detail) VALUES(?, ?, ?, ?, ?)", Date.now(), actor, action, target, detail.slice(0, 500));
 }
 
+/** who a deleted parent was, in the log: no e-mail is kept (the privacy policy: gone within 30 days) */
+export const GONE = "silinmiş hesap";
+/**
+ * A parent's account deleted: its e-mail leaves the log too (2026-11-27 --
+ * it stayed in every line about the account, for ever). The random account
+ * id stays, so the log still shows that something was done and when.
+ */
+async function forgetInAudit(id: string, email: string) {
+  if (email) {
+    await run("UPDATE audit SET actor = ? WHERE actor = ?", GONE, email);
+    await run("UPDATE audit SET target = ? WHERE target = ?", id, email);
+    await run("UPDATE audit SET detail = '' WHERE detail = ? OR (target = ? AND position(? in detail) > 0)", email, id, email);
+  }
+  await run("UPDATE audit SET detail = '' WHERE target = ? AND action IN ('account.ban', 'account.unban', 'account.delete')", id);
+}
+
+const REVOKED: Record<string, string> = { revoked: "Apple girişi iptal edildi", pending: "Apple iptali bekliyor (yeniden denenecek)", none: "" };
+/**
+ * One way an account goes, whoever asks: its Apple sign-in revoked first
+ * (Apple's rule; a failure is retried, it does not keep the account), then
+ * the account at Supabase, then everything kept here and its e-mail in the log.
+ */
+async function removeAccount(id: string, email: string, actor: string, why: string) {
+  const apple = await revokeApple(id);
+  await deleteUser(id);
+  await tx(async () => {
+    await run("DELETE FROM accounts WHERE user_id = ?", id);
+    await forgetInAudit(id, email);
+    await audit(actor, "account.delete", id, [why, REVOKED[apple]].filter(Boolean).join(" · "));
+  });
+  return apple;
+}
+
 /* ── parents and their progress ───────────────────────────────────────────── */
 
 async function seen(who: Who) {
@@ -106,6 +145,29 @@ export function summarize(data: string): ProgressSummary {
 
 /** a whole progress document, at most this big (a child's progress is a few KB) */
 export const PROGRESS_MAX_BYTES = 512 * 1024;
+/** the answer record: the phone keeps at most 6000 answers and 2500 sessions (~2 MB) */
+export const EVIDENCE_MAX_BYTES = 4 * 1024 * 1024;
+
+/** an answer record as a person reads it: how much is kept */
+export interface EvidenceSummary { answers: number; sessions: number; profiles: number; lastAt: number | null }
+export function summarizeEvidence(data: string): EvidenceSummary {
+  try {
+    const d = JSON.parse(data) as { answers?: { p?: string; t?: number }[]; sessions?: { p?: string }[] };
+    const answers = Array.isArray(d.answers) ? d.answers : [], sessions = Array.isArray(d.sessions) ? d.sessions : [];
+    const ts = answers.map((a) => Number(a.t) || 0);
+    return { answers: answers.length, sessions: sessions.length,
+             profiles: new Set([...answers.map((a) => a.p), ...sessions.map((s) => s.p)].filter(Boolean)).size,
+             lastAt: ts.length ? Math.max(...ts) : null };
+  } catch { return { answers: 0, sessions: 0, profiles: 0, lastAt: null }; }
+}
+
+const PutEvidence = z.object({
+  rev: z.number().int().min(0).nullable(),
+  data: z.looseObject({ schema: z.number().int().min(1), since: z.number(),
+                        sessions: z.array(z.looseObject({ id: z.string().max(120), p: z.string().max(80) })).max(2500),
+                        answers: z.array(z.looseObject({ id: z.string().max(200), p: z.string().max(80), t: z.number() })).max(6000) }),
+  device: z.string().max(80).default(""),
+});
 
 const Put = z.object({
   /** the version this write was based on; null: there was none */
@@ -136,8 +198,10 @@ export async function accountRoutes(app: FastifyInstance) {
     const who = ownerOf(req);
     await seen(who);
     const b = await one<BackupRow>("SELECT rev, bytes, updated_at, device FROM progress_backups WHERE user_id = ?", who.id);
-    return { id: who.id, email: who.email, provider: who.provider,
-             backup: b ? { rev: b.rev, bytes: b.bytes, updatedAt: b.updated_at, device: b.device } : null };
+    const e = await one<BackupRow>("SELECT rev, bytes, updated_at, device FROM evidence_backups WHERE user_id = ?", who.id);
+    return { id: who.id, email: who.email, provider: who.provider, appleKept: await appleKept(who.id),
+             backup: b ? { rev: b.rev, bytes: b.bytes, updatedAt: b.updated_at, device: b.device } : null,
+             evidence: e ? { rev: e.rev, bytes: e.bytes, updatedAt: e.updated_at, device: e.device } : null };
   });
 
   app.get("/me/progress", async (req, reply) => {
@@ -168,14 +232,69 @@ export async function accountRoutes(app: FastifyInstance) {
     return { rev, updatedAt: now };
   }));
 
+  /* the games' answers, the same way as the progress (2026-11-27) */
+  app.get("/me/evidence", async (req, reply) => {
+    const who = ownerOf(req);
+    await seen(who);
+    const b = await one<BackupRow>("SELECT * FROM evidence_backups WHERE user_id = ?", who.id);
+    if (!b) return reply.code(404).send({ code: "NO_BACKUP", error: "Bu hesapta cevap kaydı yok." });
+    return { rev: b.rev, updatedAt: b.updated_at, device: b.device, data: JSON.parse(b.data) };
+  });
+
+  app.put("/me/evidence", (req, reply) => tx(async () => {
+    const who = ownerOf(req);
+    const b = PutEvidence.safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: `Geçersiz cevap kaydı: ${b.error.issues[0]?.message ?? ""}` });
+    const text = JSON.stringify(b.data.data);
+    if (Buffer.byteLength(text) > EVIDENCE_MAX_BYTES) return reply.code(413).send({ error: "Cevap kaydı çok büyük." });
+    await seen(who);
+    const cur = await one<BackupRow>("SELECT * FROM evidence_backups WHERE user_id = ?", who.id);
+    if ((cur?.rev ?? null) !== b.data.rev)
+      return reply.code(409).send({ code: "STALE", error: "Cevap kaydı başka bir cihazdan değişti.",
+                                    current: cur ? { rev: cur.rev, updatedAt: cur.updated_at } : null });
+    const rev = (cur?.rev ?? 0) + 1, now = Date.now();
+    await run(`INSERT INTO evidence_backups(user_id, data, schema, rev, bytes, device, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, schema = excluded.schema, rev = excluded.rev,
+                 bytes = excluded.bytes, device = excluded.device, updated_at = excluded.updated_at`,
+              who.id, text, b.data.data.schema, rev, Buffer.byteLength(text), b.data.device, now);
+    return { rev, updatedAt: now };
+  }));
+
   /* the account deleted from the app: the account itself (Supabase) and everything kept here */
   app.delete("/me", async (req, reply) => {
     const who = ownerOf(req);
     if (who.email && await one("SELECT email FROM admins WHERE email = ?", who.email))
       return reply.code(409).send({ code: "IS_ADMIN", error: "Bu hesap panelin bir yöneticisi: uygulamadan silinemez. Önce yöneticilerden çıkarılmalı." });
-    try { await deleteUser(who.id); } catch (e) { return authFail(reply, e); }
-    await run("DELETE FROM accounts WHERE user_id = ?", who.id);
-    await audit(who.email || who.id, "account.delete", who.id, "uygulamadan, kendisi");
+    try { await removeAccount(who.id, who.email, GONE, "uygulamadan, kendisi"); } catch (e) { return authFail(reply, e); }
+    return { ok: true };
+  });
+
+  /* signed in with Apple's sheet: its one-time code, traded and kept to revoke it later */
+  app.post("/me/apple", async (req, reply) => {
+    const who = ownerOf(req);
+    const b = z.object({ code: z.string().min(10).max(2000) }).safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: "Apple kodu yok." });
+    await seen(who);
+    try { return { kept: await keepApple(who.id, b.data.code) }; }
+    catch (e) {
+      if (e instanceof AppleError) return reply.code(502).send({ code: "APPLE", error: `Apple kodu kabul etmedi: ${e.message}` });
+      throw e;
+    }
+  });
+
+  /* Apple's own notices (public: Apple signs them, `readNotice` checks it) */
+  app.post("/app/apple/notify", async (req, reply) => {
+    const b = z.object({ payload: z.string().min(20).max(20_000) }).safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: "payload yok" });
+    let ev;
+    try { ev = await readNotice(b.data.payload); } catch { return reply.code(400).send({ error: "geçersiz bildirim" }); }
+    if (ev.userId && ev.type === "account-delete") {
+      const u = await getUser(ev.userId).catch(() => null);
+      try { await removeAccount(ev.userId, u?.email ?? "", "Apple", "Apple kimliği silindi"); } catch (e) { return authFail(reply, e); }
+    } else if (ev.userId && ev.type === "consent-revoked") {
+      await forgetApple(ev.userId);
+      await audit("Apple", "apple.consent_revoked", ev.userId, "Apple ile girişi durdurdu");
+    }
     return { ok: true };
   });
 
@@ -244,16 +363,19 @@ export async function accountRoutes(app: FastifyInstance) {
   const decorate = async (users: AuthUser[]) => {
     if (!users.length) return [];
     const ids = users.map((u) => u.id), marks = ids.map(() => "?").join(",");
-    const [accs, backs, admins] = await Promise.all([
+    const [accs, backs, evs, admins, apples] = await Promise.all([
       all<{ user_id: string; last_seen_at: number }>(`SELECT user_id, last_seen_at FROM accounts WHERE user_id IN (${marks})`, ...ids),
       all<BackupRow>(`SELECT * FROM progress_backups WHERE user_id IN (${marks})`, ...ids),
+      all<BackupRow>(`SELECT * FROM evidence_backups WHERE user_id IN (${marks})`, ...ids),
       all<{ email: string }>("SELECT email FROM admins"),
+      all<{ user_id: string }>(`SELECT user_id FROM apple_tokens WHERE user_id IN (${marks})`, ...ids),
     ]);
     const adminSet = new Set(admins.map((a) => a.email));
     return users.map((u) => {
-      const b = backs.find((x) => x.user_id === u.id);
-      return { ...u, admin: adminSet.has(u.email), lastSeenAt: accs.find((x) => x.user_id === u.id)?.last_seen_at ?? null,
-               backup: b ? { rev: b.rev, bytes: b.bytes, updatedAt: b.updated_at, device: b.device, summary: summarize(b.data) } : null };
+      const b = backs.find((x) => x.user_id === u.id), e = evs.find((x) => x.user_id === u.id);
+      return { ...u, admin: adminSet.has(u.email), appleKept: apples.some((x) => x.user_id === u.id), lastSeenAt: accs.find((x) => x.user_id === u.id)?.last_seen_at ?? null,
+               backup: b ? { rev: b.rev, bytes: b.bytes, updatedAt: b.updated_at, device: b.device, summary: summarize(b.data) } : null,
+               evidence: e ? { rev: e.rev, bytes: e.bytes, updatedAt: e.updated_at, device: e.device, summary: summarizeEvidence(e.data) } : null };
     });
   };
 
@@ -314,18 +436,18 @@ export async function accountRoutes(app: FastifyInstance) {
       const u = await getUser(id);
       if (u && await one("SELECT email FROM admins WHERE email = ?", u.email))
         return reply.code(409).send({ code: "IS_ADMIN", error: "Bu hesap bir yönetici: önce yöneticilerden çıkarın." });
-      await deleteUser(id);
-      await run("DELETE FROM accounts WHERE user_id = ?", id);
-      await audit(me.actor, "account.delete", id, u?.email ?? "");
-      return { ok: true };
+      const apple = await removeAccount(id, u?.email ?? "", me.actor, "");
+      return { ok: true, apple };
     } catch (e) { return authFail(reply, e); }
   });
 
   app.delete("/users/:id/progress", async (req) => {
     const id = (req.params as { id: string }).id;
-    const r = await run("DELETE FROM progress_backups WHERE user_id = ?", id);
-    if (r.changes) await audit(callerOf(req).actor, "progress.delete", id);
-    return { ok: true, deleted: r.changes > 0 };
+    /* the panel's "yedeği sil": the progress and the answers together */
+    const [r, e] = await tx(async () => [await run("DELETE FROM progress_backups WHERE user_id = ?", id),
+                                         await run("DELETE FROM evidence_backups WHERE user_id = ?", id)]);
+    if (r.changes || e.changes) await audit(callerOf(req).actor, "progress.delete", id);
+    return { ok: true, deleted: r.changes > 0 || e.changes > 0 };
   });
 
   app.get("/audit", async (req) => {
