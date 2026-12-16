@@ -152,6 +152,9 @@ export const Inventory = z.object({
   palette: IPalette.optional(),
   /** the app's "Şarkılar" tab: an older app's inventory has none, and no release brings it films */
   songVideos: z.object({ since: z.number().int() }).optional(),
+  /** the app's sounds a release may replace (the panel's "Efektler"): effects,
+   *  a room's noise, a place's music -- by id (`core/sounds.ts` → REPLACEABLE) */
+  sounds: z.object({ since: z.number().int(), ids: z.array(z.string()) }).optional(),
 });
 export type InventoryDoc = z.infer<typeof Inventory>;
 export type TemplateInfo = z.infer<typeof Template>;

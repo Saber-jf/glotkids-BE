@@ -85,6 +85,18 @@ const JobId = z.string().refine(jobIdOk, "iş kimliği 8–80 karakter: harf, ra
 /* ── ElevenLabs ───────────────────────────────────────────────────────────── */
 
 const EL = "https://api.elevenlabs.io";
+/**
+ * A SOUND EFFECT (2026-12-16, the studio's "Efektler" tab): ElevenLabs'
+ * text-to-sound. SFX v3 by default; a loop (an ambience) only exists on v2.
+ * Duration from 0.5 to 30 s, or left to the model (null).
+ */
+const Sfx = z.object({
+  text: z.string().min(1).max(450),
+  duration_seconds: z.number().min(0.5).max(30).nullable().optional(),
+  prompt_influence: z.number().min(0).max(1).optional(),
+  loop: z.boolean().optional(),
+  name: z.string().max(120), jobId: JobId,
+});
 const Tts = z.object({
   voiceId: z.string().min(1), text: z.string().min(1).max(5000), model_id: z.string(),
   language_code: z.string().optional(), seed: z.number().int().optional(),
@@ -235,6 +247,41 @@ export async function aiRoutes(app: FastifyInstance) {
         body: JSON.stringify({ text: q.text, model_id: q.model_id, language_code: q.language_code,
                                seed: q.seed, voice_settings: q.voice_settings,
                                pronunciation_dictionary_locators: q.pronunciation_dictionary_locators }),
+      }, LIMIT_MS.tts), "ElevenLabs");
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (!buf.length) throw new Upstream(502, "ElevenLabs: boş ses döndü");
+      const a = await storeBuffer(buf, `${q.name}.mp3`, r.headers.get("content-type")?.split(";")[0] || "audio/mpeg");
+      await jobAsset(id, a);
+      await endJob(id, []);
+      return { ...a, jobId: id };
+    } catch (e) {
+      const done = await endJob(id, [(e as Error).message], unsure(e));
+      return fail(reply, e, done);
+    }
+  });
+
+  /* A sound effect, a paid job like a take: stored the moment it arrives,
+     asked again under the same job id it is answered from what was stored */
+  app.post("/ai/eleven/sfx", async (req, reply) => {
+    let q: z.infer<typeof Sfx>;
+    try { q = Sfx.parse(req.body); } catch (e) { return fail(reply, e); }
+    const id = q.jobId ?? newId("job");
+    const { fresh, job } = await openJob(id, "sfx", { ...q, jobId: undefined });
+    if (!fresh) {
+      if (job.status === "running") return reply.code(409).send({ error: "Bu iş hâlâ sürüyor.", code: "JOB_RUNNING", job });
+      if (job.status === "uncertain") return reply.code(409).send({ error: job.errors.join(" "), code: "JOB_UNCERTAIN", job });
+      if (job.assets[0]) return { ...job.assets[0], jobId: id };
+      return reply.code(502).send({ error: job.errors.join("; ") || "İş başarısız oldu", code: "PROVIDER_ERROR", job });
+    }
+    try {
+      const r = await check(await call("ElevenLabs", `${EL}/v1/sound-generation?output_format=mp3_44100_128`, {
+        method: "POST", headers: { "xi-api-key": await key("elevenlabs"), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: q.text, model_id: q.loop ? "eleven_text_to_sound_v2" : "eleven_text_to_sound_v3",
+          ...(q.duration_seconds ? { duration_seconds: q.duration_seconds } : {}),
+          ...(q.prompt_influence !== undefined ? { prompt_influence: q.prompt_influence } : {}),
+          ...(q.loop ? { loop: true } : {}),
+        }),
       }, LIMIT_MS.tts), "ElevenLabs");
       const buf = Buffer.from(await r.arrayBuffer());
       if (!buf.length) throw new Upstream(502, "ElevenLabs: boş ses döndü");

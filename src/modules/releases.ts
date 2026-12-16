@@ -96,6 +96,11 @@ export interface Manifest {
   /** SONGS (the panel's "Müzik") for the app's OWN music stops; a land's
    *  music stop carries its song in its slide. Absent: the build's own */
   songs?: { since: number; list: { stop: string; id: string; title: string; asset: string }[] };
+  /** SOUNDS (the panel's "Efektler"): the sounds marked "Uygulamaya gönder",
+   *  each with its chosen takes in order (prepared by the panel where it
+   *  could; `gain` where it could only measure). A sound that is here plays
+   *  ONLY these takes on the phone; absent: the build's own */
+  sounds?: { since: number; list: { id: string; takes: { asset: string; gain?: number }[] }[] };
   /** FONTS (the panel's "Yazı tipi"): at most one per role, the file as an
    *  asset id and the shortest safe line measured on it. Absent: the app's
    *  own four faces. A phone of a build before `since` does not get it */
@@ -159,7 +164,7 @@ export interface ManifestSlide {
   pack?: string;
 }
 
-export interface DraftIssue extends Issue { item: string; kind: "game" | "category" | "clip" | "asset" | "roadmap" | "pack" | "mascot" | "song" | "font" | "palette" | "songvideo" }
+export interface DraftIssue extends Issue { item: string; kind: "game" | "category" | "clip" | "asset" | "roadmap" | "pack" | "mascot" | "song" | "font" | "palette" | "songvideo" | "sound" }
 
 /** a category step as a phone gets it: a game step names its engine and title
  *  itself, so it plays whether its game is on the menu, hidden, or one of the
@@ -171,6 +176,47 @@ export type ManifestStep = Step | { id: string; kind: "game"; game: string | nul
 interface StudioDoc {
   lines?: { clip: string; text: string; approved?: string; approvedText?: string }[];
   takes?: { clip: string; asset: string; text: string; cut?: unknown }[];
+  sfx?: Record<string, { chosen?: (string | null)[]; live?: boolean; ready?: Record<string, { asset?: string; gain?: number }> }>;
+}
+
+/** an effect is a moment: a file this big is a mistake (a whole song put where a "tok" goes) */
+export const SOUND_MAX_BYTES = 1_500_000;
+/** a place's music or its noise */
+export const SOUND_LONG_MAX_BYTES = 12_000_000;
+const longSound = (id: string) => id.startsWith("music-") && !id.startsWith("music-win") || id.startsWith("amb-");
+
+/**
+ * The panel's sounds for a release: every sound marked "Uygulamaya gönder"
+ * that this app plays, with its chosen takes. A take the panel prepared
+ * travels as that prepared file; one it only measured, as itself with its
+ * gain; one it did neither to still travels (a warning: it may start late or
+ * sit at another level than its neighbours).
+ */
+export function soundsOf(studio: StudioDoc | undefined, ids: ReadonlySet<string>,
+                         rows: ReadonlyMap<string, { kind: string; size: number }>,
+                         use: (id: string) => string | null,
+                         issue: (item: string, level: "error" | "warn", text: string) => void) {
+  const list: { id: string; takes: { asset: string; gain?: number }[] }[] = [];
+  for (const [id, e] of Object.entries(studio?.sfx ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!e?.live) continue;
+    if (!ids.has(id)) { issue(id, "warn", `"${id}" bu uygulamanın çaldığı bir ses değil; yayına girmez.`); continue; }
+    const takes: { asset: string; gain?: number }[] = [];
+    for (const from of (Array.isArray(e.chosen) ? e.chosen : []).filter((x): x is string => !!x)) {
+      const r = e.ready?.[from];
+      const id2 = r?.asset && rows.has(r.asset) ? r.asset : from;
+      const row = rows.get(id2);
+      if (!row) { issue(id, "error", `"${id}" için seçilen dosya (${from}) kütüphanede yok.`); continue; }
+      if (row.kind !== "audio") { issue(id, "error", `"${id}" için seçilen dosya bir ses dosyası değil.`); continue; }
+      const max = longSound(id) ? SOUND_LONG_MAX_BYTES : SOUND_MAX_BYTES;
+      if (row.size > max) { issue(id, "error", `"${id}" için seçilen dosya çok büyük (${(row.size / 1e6).toFixed(1)} MB; en çok ${(max / 1e6).toFixed(1)} MB).`); continue; }
+      if (!r) issue(id, "warn", `"${id}" için seçilen bir çeşit uygulama için hazırlanmadı (kırpılmadı, seviyesi eşitlenmedi): geç başlayabilir, ötekilerden kısık ya da yüksek çalabilir. Efektler sekmesinde "Hazırla"ya basın.`);
+      const a = use(id2);
+      if (a) takes.push(r?.gain !== undefined && !r.asset ? { asset: a, gain: r.gain } : { asset: a });
+    }
+    if (!takes.length) { issue(id, "warn", `"${id}" uygulamaya gönderilecek ama seçili çeşidi yok; uygulama kendi sesini çalar.`); continue; }
+    list.push({ id, takes });
+  }
+  return list;
 }
 
 /** a frame whose blank has text on both sides: its recording needs a cut */
@@ -452,6 +498,10 @@ export async function buildDraft(): Promise<{ manifest: Manifest; issues: DraftI
   const renamed = (minv?.builtin ?? []).filter((b) => mascotList.some((x) => x.role === b.role && x.name !== b.name)).map((b) => b.name);
 
   const studio = (await readDocument("studio"))?.data as StudioDoc | undefined;
+  /* the sounds marked for the app ("Efektler" → "Uygulamaya gönder") */
+  const soundList = inv?.sounds
+    ? soundsOf(studio, new Set(inv.sounds.ids), rows, use, (item, level, text) => issues.push({ level, item, kind: "sound", text }))
+    : [];
   const takes = Array.isArray(studio?.takes) ? studio!.takes : [];
   for (const l of Array.isArray(studio?.lines) ? studio!.lines : []) {
     if (!l.approved || !rows.has(l.approved)) continue;
@@ -555,6 +605,7 @@ export async function buildDraft(): Promise<{ manifest: Manifest; issues: DraftI
                 ...(typography ? { typography } : {}),
                 ...(palette ? { palette } : {}),
                 ...(songVideos ? { songVideos } : {}),
+                ...(soundList.length && inv?.sounds ? { sounds: { since: inv.sounds.since, list: soundList } } : {}),
                 ...(songList.length && inv?.songs ? { songs: { since: inv.songs.since, list: songList } } : {}) },
     issues,
   };
@@ -584,6 +635,7 @@ export function diff(a: Manifest | null, b: Manifest): Diff {
       sets: x.sets.map((y) => ({ ...y, asset: fp(m, y.asset) })) }]))],
     ["yürüyüş", (m) => new Map(m.mascots ? [["harita ve sahneler", m.mascots.travel]] : [])],
     ["şarkı", (m) => new Map((m.songs?.list ?? []).map((x) => [x.stop, { ...x, asset: fp(m, x.asset) }]))],
+    ["ses", (m) => new Map((m.sounds?.list ?? []).map((x) => [x.id, x.takes.map((t) => ({ ...t, asset: fp(m, t.asset) }))]))],
     ["yazı tipi", (m) => new Map((m.typography?.faces ?? []).map((x) => [x.role, { ...x, asset: fp(m, x.asset) }]))],
     ["renk paleti", (m) => new Map(m.palette ? [[m.palette.name || m.palette.id, m.palette.colors]] : [])],
     ["şarkı videosu", (m) => new Map((m.songVideos?.list ?? []).map((x, i) => [x.id, { ...x, video: fp(m, x.video), poster: fp(m, x.poster), at: i }]))],
@@ -715,7 +767,11 @@ export function forBuild(m: Manifest, build: number): Manifest {
   const packs = (m.packs ?? []).filter((p) => p.lands.every((id) => slides.some((sl) => sl.id === id)))
     .map((p) => ({ ...p, assets: p.assets.filter((id) => !!assets[id]) }));
   const cats = categories.filter((c) => !c.pack || packs.some((p) => p.id === c.pack));
-  const { roadmap: _r, packs: _p, mascots: _m, songs: _s, typography: _t, palette: _c, songVideos: _v, ...rest } = m;
+  const { roadmap: _r, packs: _p, mascots: _m, songs: _s, typography: _t, palette: _c, songVideos: _v, sounds: _f, ...rest } = m;
+  /* the panel's sounds, if this build plays them by id -- and only the ids it has */
+  const sids = new Set(inv?.sounds?.ids ?? []);
+  const soundsFor = m.sounds && build >= m.sounds.since && inv?.sounds ? m.sounds.list.filter((x) => sids.has(x.id)) : [];
+  soundsFor.forEach((x) => x.takes.forEach((t) => used.add(t.asset)));
   /* the palette, if this build draws one (an older one keeps its own colours) */
   const palette = m.palette && build >= m.palette.since && inv?.palette ? m.palette : null;
   /* the songs of the app's own music stops, if this build plays them */
@@ -731,13 +787,14 @@ export function forBuild(m: Manifest, build: number): Manifest {
   const songVideos = m.songVideos && build >= m.songVideos.since && inv?.songVideos ? m.songVideos : null;
   if (songVideos) songVideos.list.forEach((x) => { used.add(x.video); used.add(x.poster); });
   return { ...rest, games, categories: cats, sets, words,
-           assets: mascots || songs || typography || songVideos ? Object.fromEntries(Object.entries(m.assets).filter(([id]) => used.has(id))) : assets,
+           assets: mascots || songs || typography || songVideos || soundsFor.length ? Object.fromEntries(Object.entries(m.assets).filter(([id]) => used.has(id))) : assets,
            ...(slides.length ? { roadmap: { since: m.roadmap!.since, slides } } : {}),
            ...(packs.length ? { packs } : {}),
            ...(mascots ? { mascots } : {}),
            ...(typography ? { typography } : {}),
            ...(palette ? { palette } : {}),
            ...(songVideos ? { songVideos } : {}),
+           ...(soundsFor.length ? { sounds: { since: m.sounds!.since, list: soundsFor } } : {}),
            ...(songs ? { songs } : {}) };
 }
 
@@ -767,6 +824,7 @@ export async function releaseRoutes(app: FastifyInstance) {
                 fonts: manifest.typography?.faces.length ?? 0,
                 palette: manifest.palette?.name ?? "",
                 songVideos: manifest.songVideos?.list.length ?? 0,
+                sounds: manifest.sounds?.list.length ?? 0,
                 /* what every phone downloads before it switches: the films come later */
                 lazyBytes: (manifest.songVideos?.lazy ?? []).reduce((n, id) => n + (manifest.assets[id]?.size ?? 0), 0),
                 bytes: Object.values(manifest.assets).reduce((n, a) => n + a.size, 0) },

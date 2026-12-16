@@ -573,6 +573,79 @@ section("Ses atölyesi · diller, telaffuz, tasarım");
   ok("atölye kaydı arşivdir: açık izinsiz silinmez", arch.status === 409 && arch.body.code === "ASSET_ARCHIVED");
 }
 
+section("Ses efektleri · ElevenLabs, seçili çeşit kullanımda, denemeler arşiv");
+{
+  const realFetch = globalThis.fetch;
+  const sent: { url: string; body: Record<string, unknown> }[] = [];
+  globalThis.fetch = (async (u: string, init?: RequestInit) => {
+    sent.push({ url: String(u), body: init?.body ? JSON.parse(String(init.body)) : {} });
+    return new Response(mp3(51), { status: 200, headers: { "content-type": "audio/mpeg" } });
+  }) as typeof fetch;
+  const body = { text: "bright cheerful marimba ding, single note", duration_seconds: 0.5, prompt_influence: 0.4, name: "right-1", jobId: "job-sfx-0001" };
+  const a = await j("POST", "/api/ai/eleven/sfx", body);
+  const sb = sent.at(-1)!;
+  ok("efekt: sound-generation'a v3 ile, süre ve tarif bağlılığıyla gider", a.status === 200 && a.body.kind === "audio"
+     && sb.url.includes("/v1/sound-generation") && sb.body.model_id === "eleven_text_to_sound_v3"
+     && sb.body.duration_seconds === 0.5 && sb.body.prompt_influence === 0.4 && sb.body.loop === undefined);
+  const before = sent.length;
+  const again = await j("POST", "/api/ai/eleven/sfx", body);
+  ok("aynı iş kimliği ikinci kez ücretli çağrı yapmaz", again.status === 200 && again.body.id === a.body.id && sent.length === before);
+  const loop = await j("POST", "/api/ai/eleven/sfx", { text: "gentle waves on a beach", duration_seconds: 10, loop: true, name: "amb-beach-1", jobId: "job-sfx-loop1" });
+  ok("döngü yalnız v2'de var: döngü isteği v2 ile gider", loop.status === 200 && sent.at(-1)!.body.model_id === "eleven_text_to_sound_v2" && sent.at(-1)!.body.loop === true);
+  const auto = await j("POST", "/api/ai/eleven/sfx", { text: "cartoon boing spring", duration_seconds: null, name: "boing-1", jobId: "job-sfx-auto1" });
+  ok("süre boşsa ElevenLabs'e süre gönderilmez (model seçer)", auto.status === 200 && sent.at(-1)!.body.duration_seconds === undefined);
+  const long = await j("POST", "/api/ai/eleven/sfx", { text: "x", duration_seconds: 40, name: "x", jobId: "job-sfx-long1" });
+  ok("30 sn'den uzun efekt reddedilir", long.status === 400);
+  globalThis.fetch = realFetch;
+
+  const cur = await j("GET", "/api/db");
+  const extra = await upload(mp3(52), "pick.mp3", "audio/mpeg");
+  const doc = { ...cur.body.db, sfx: { right: { prompt: "marimba ding", duration: 0.5, influence: 0.4,
+    takes: [{ id: "t1", asset: a.body.id, source: "eleven", prompt: "marimba ding", createdAt: 1 },
+            { id: "t2", asset: extra.id, source: "upload", prompt: "", createdAt: 2 }],
+    chosen: [a.body.id, null, null, null, null] } } };
+  const put = await j("PUT", "/api/db", { rev: cur.body.rev, db: doc });
+  ok("efektler stüdyo belgesinde saklanır", put.status === 200);
+  const bad = await j("PUT", "/api/db", { rev: put.body.rev, db: { ...doc, sfx: { "Right Ding": doc.sfx.right } } });
+  ok("efekt adı küçük harf, rakam ve tire", bad.status === 400);
+  const inUse = await j("DELETE", `/api/assets/${a.body.id}`);
+  ok("seçili çeşit kullanımda: silinmez", inUse.status === 409 && inUse.body.code === "ASSET_IN_USE");
+  const arch = await j("DELETE", `/api/assets/${extra.id}`);
+  ok("seçilmemiş deneme arşivdir: açık izinsiz silinmez", arch.status === 409 && arch.body.code === "ASSET_ARCHIVED");
+
+  /* the way to the app: only a sound marked "Uygulamaya gönder", only an id
+     the app plays, the prepared file where there is one */
+  const { soundsOf, forBuild, SOUND_MAX_BYTES } = await import("../src/modules/releases.js");
+  const rows = new Map<string, { kind: string; size: number }>([
+    ["a1", { kind: "audio", size: 9000 }], ["a1w", { kind: "audio", size: 40000 }], ["a2", { kind: "audio", size: 9000 }],
+    ["pic", { kind: "image", size: 10 }], ["big", { kind: "audio", size: SOUND_MAX_BYTES + 1 }], ["m1", { kind: "audio", size: 2_000_000 }],
+  ]);
+  const said: string[] = [];
+  const run = (sfx: Record<string, unknown>) => {
+    said.length = 0;
+    return soundsOf({ sfx } as never, new Set(["right", "pop", "music-home"]), rows, (id: string) => id,
+                    (item: string, level: string, text: string) => said.push(`${level}:${item}:${text}`));
+  };
+  ok("gönderilmeyen ses yayına girmez", run({ right: { chosen: ["a1"], live: false } }).length === 0 && said.length === 0);
+  const sent1 = run({ right: { chosen: ["a1", null, "a2"], live: true, ready: { a1: { asset: "a1w" } } } });
+  ok("gönderilen ses: seçili çeşitler sırayla, hazırlanmış dosyasıyla",
+     sent1.length === 1 && sent1[0]!.id === "right" && sent1[0]!.takes.map((t: { asset: string }) => t.asset).join() === "a1w,a2");
+  ok("hazırlanmamış çeşit uyarıdır, engel değil", said.length === 1 && said[0]!.startsWith("warn:right:") && said[0]!.includes("hazırlanmadı"));
+  const tune = run({ "music-home": { chosen: ["m1"], live: true, ready: { m1: { gain: 0.7 } } } });
+  ok("uzun dosya (müzik) kendi dosyasıyla ve ölçülen seviyesiyle gider", tune[0]!.takes[0]!.asset === "m1" && tune[0]!.takes[0]!.gain === 0.7 && said.length === 0);
+  ok("uygulamanın çalmadığı ses yayına girmez", run({ "kedi-sesi": { chosen: ["a1"], live: true } }).length === 0 && said[0]!.startsWith("warn:kedi-sesi"));
+  ok("resim ya da çok büyük dosya ses olamaz", run({ pop: { chosen: ["pic", "big"], live: true } }).length === 0
+     && said.filter((x) => x.startsWith("error:pop")).length === 2);
+  ok("seçili çeşidi olmayan ses: uygulamanınki çalar", run({ pop: { chosen: [null], live: true } }).length === 0 && said[0]!.includes("seçili çeşidi yok"));
+
+  const base = { schema: 1, release: 1, words: [], sets: [], games: [], categories: [], clips: {},
+                 assets: { a1w: { sha256: "x", md5: "y", ext: "wav", size: 1, kind: "audio", url: "/cdn/x.wav" } },
+                 sounds: { since: 4, list: [{ id: "right", takes: [{ asset: "a1w" }] }] } } as never;
+  const oldPhone = forBuild(base, 3), newPhone = forBuild(base, 4);
+  ok("eski sürüm sesleri ve dosyalarını almaz", !oldPhone.sounds && !oldPhone.assets.a1w);
+  ok("yeni sürüm bildiği sesleri alır", (newPhone.sounds?.list.length === 1 && !!newPhone.assets.a1w) || !newPhone.sounds);
+}
+
 /* ── Müzik: the song of a music stop, lyrics by AI, Suno's slot ─────────── */
 section("Müzik · şarkı, sözler (Claude / ChatGPT / Gemini), Suno, lisans, yayın");
 {

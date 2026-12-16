@@ -97,6 +97,26 @@ const Workshop = z.looseObject({
   text: z.string().max(5000), tag: z.string().max(200), lang: z.string().max(8), voiceId: z.string().max(80),
   model: z.string().max(80), asset: assetRef, createdAt: z.number(),
 });
+/** a sound effect of the app's list (the "Efektler" tab): its tries and the takes chosen for its variants */
+const SfxTake = z.looseObject({
+  id: z.string().max(80), asset: assetRef, source: z.enum(["eleven", "upload"]),
+  prompt: z.string().max(600), createdAt: z.number(),
+});
+const SfxEntry = z.looseObject({
+  prompt: z.string().max(600).optional(),
+  duration: z.number().min(0.5).max(30).nullable().optional(),
+  influence: z.number().min(0).max(1).optional(),
+  takes: z.array(SfxTake).max(500).default([]),
+  /* one place per variant (right-1 … right-5); null: not chosen yet */
+  chosen: z.array(assetRef.nullable()).max(20).default([]),
+  /* "Uygulamaya gönder": the chosen takes travel with the next release and
+     replace the app's own files of this sound. Off: the app plays its own. */
+  live: z.boolean().default(false),
+  /* a chosen take as the phone plays it (the panel prepares it: cut to the
+     sound, levelled -- a WAV of its own), or, for a file too long to remake
+     in the browser, only how much louder or quieter to play it */
+  ready: z.record(assetRef, z.looseObject({ asset: assetRef.optional(), gain: z.number().min(0.05).max(4).optional() })).default({}),
+});
 const Gen = z.looseObject({
   id: z.string().max(80), asset: assetRef, kind: z.enum(["icon", "background"]), provider: z.enum(["openai", "gemini"]),
   model: z.string().max(80), prompt: z.string().max(8000), subject: z.string().max(200), createdAt: z.number(),
@@ -120,6 +140,7 @@ export const Doc = z.looseObject({
   pron: z.record(z.string().max(60), z.object({ ipa: z.string().max(120) })).default({}),
   pronDict: z.looseObject({ id: z.string().max(80), version: z.string().max(80).nullable(), hash: z.string().max(80) }).optional(),
   workshop: z.array(Workshop).max(20000).default([]),
+  sfx: z.record(z.string().regex(/^[a-z0-9-]{1,60}$/), SfxEntry).default({}),
 });
 const Save = z.object({ rev: z.number().int().min(0), db: z.unknown() });
 /** a document larger than this is a mistake, not a studio */
