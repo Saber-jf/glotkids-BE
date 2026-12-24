@@ -716,6 +716,17 @@ export const MIGRATIONS: string[] = [
   );
   CREATE INDEX apple_tokens_sub ON apple_tokens(sub);
   `,
+  /* 10 (2026-12-24): PRO GIVEN FROM THE PANEL. A row: this account is Pro
+     without buying (what was bought is RevenueCat's to know, not ours). Not
+     tied to the `accounts` row: Supabase lists people this server has not
+     seen yet, and they may be given Pro too -- so deleting an account
+     deletes its row here by hand (`removeAccount`). By whom is in `audit`. */
+  `
+  CREATE TABLE pro_grants (
+    user_id    TEXT PRIMARY KEY,
+    created_at BIGINT NOT NULL
+  );
+  `,
 ];
 
 /** the schema this code brings a database to; a backup of a later one is not restored here */
@@ -724,7 +735,8 @@ export const SCHEMA_LATEST = MIGRATIONS.length;
 /** the tables, parents before children: the order a copy is written in */
 export const TABLES = ["meta", "assets", "words", "word_audio", "sets", "set_words", "capabilities", "games", "categories",
   "releases", "channels", "documents", "document_history", "jobs", "packs", "road_slides", "mascots", "songs",
-  "admins", "accounts", "progress_backups", "audit", "fonts", "palettes", "song_videos", "evidence_backups", "apple_tokens"] as const;
+  "admins", "accounts", "progress_backups", "audit", "fonts", "palettes", "song_videos", "evidence_backups", "apple_tokens",
+  "pro_grants"] as const;
 /** the tables whose id the database counts: after a copy, the counter goes past the copied ids */
 export const IDENTITY = ["releases", "document_history", "audit"] as const;
 /**
@@ -734,6 +746,7 @@ export const IDENTITY = ["releases", "document_history", "audit"] as const;
  */
 export const TABLE_SINCE: Partial<Record<(typeof TABLES)[number], number>> = {
   admins: 4, accounts: 4, progress_backups: 4, audit: 4, fonts: 5, palettes: 6, song_videos: 7, evidence_backups: 8, apple_tokens: 9,
+  pro_grants: 10,
 };
 
 /** the lock a running server holds for as long as it runs (`owner.ts`); the migrations' is WRITER_LOCK + 1 */

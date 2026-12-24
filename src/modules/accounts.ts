@@ -21,6 +21,9 @@
  *               this server knows of each; ban, unban, delete, forget the
  *               progress. Deleting an account in the app is the same delete
  *               (a store requires it to be possible in the app).
+ *   PRO         an admin may give any account GlotKids Pro, and take it back
+ *               (2026-12-24). The app asks `/api/me`; what was BOUGHT is
+ *               RevenueCat's, this server neither knows nor changes it.
  *   AUDIT       every change to an account or to the admins, by whom.
  *
  *   app    GET /api/app/auth                          (public: how to sign in)
@@ -30,6 +33,7 @@
  *          POST /api/app/apple/notify (public: Apple's own notices, `apple.ts`)
  *   admin  GET /api/admins · POST /api/admins · DELETE /api/admins/:email
  *          GET /api/users · GET/DELETE /api/users/:id
+ *          POST /api/users/:id/pro (give / take back Pro)
  *          POST /api/users/:id/ban · DELETE /api/users/:id/progress (both backups)
  *          GET /api/audit
  */
@@ -97,7 +101,7 @@ async function forgetInAudit(id: string, email: string) {
     await run("UPDATE audit SET target = ? WHERE target = ?", id, email);
     await run("UPDATE audit SET detail = '' WHERE detail = ? OR (target = ? AND position(? in detail) > 0)", email, id, email);
   }
-  await run("UPDATE audit SET detail = '' WHERE target = ? AND action IN ('account.ban', 'account.unban', 'account.delete')", id);
+  await run("UPDATE audit SET detail = '' WHERE target = ? AND action IN ('account.ban', 'account.unban', 'account.delete', 'account.pro', 'account.unpro')", id);
 }
 
 const REVOKED: Record<string, string> = { revoked: "Apple girişi iptal edildi", pending: "Apple iptali bekliyor (yeniden denenecek)", none: "" };
@@ -111,6 +115,7 @@ async function removeAccount(id: string, email: string, actor: string, why: stri
   await deleteUser(id);
   await tx(async () => {
     await run("DELETE FROM accounts WHERE user_id = ?", id);
+    await run("DELETE FROM pro_grants WHERE user_id = ?", id);
     await forgetInAudit(id, email);
     await audit(actor, "account.delete", id, [why, REVOKED[apple]].filter(Boolean).join(" · "));
   });
@@ -200,6 +205,8 @@ export async function accountRoutes(app: FastifyInstance) {
     const b = await one<BackupRow>("SELECT rev, bytes, updated_at, device FROM progress_backups WHERE user_id = ?", who.id);
     const e = await one<BackupRow>("SELECT rev, bytes, updated_at, device FROM evidence_backups WHERE user_id = ?", who.id);
     return { id: who.id, email: who.email, provider: who.provider, appleKept: await appleKept(who.id),
+             /* Pro given from the panel; a purchase is the store's own answer */
+             pro: !!(await one("SELECT user_id FROM pro_grants WHERE user_id = ?", who.id)),
              backup: b ? { rev: b.rev, bytes: b.bytes, updatedAt: b.updated_at, device: b.device } : null,
              evidence: e ? { rev: e.rev, bytes: e.bytes, updatedAt: e.updated_at, device: e.device } : null };
   });
@@ -363,17 +370,19 @@ export async function accountRoutes(app: FastifyInstance) {
   const decorate = async (users: AuthUser[]) => {
     if (!users.length) return [];
     const ids = users.map((u) => u.id), marks = ids.map(() => "?").join(",");
-    const [accs, backs, evs, admins, apples] = await Promise.all([
+    const [accs, backs, evs, admins, apples, pros] = await Promise.all([
       all<{ user_id: string; last_seen_at: number }>(`SELECT user_id, last_seen_at FROM accounts WHERE user_id IN (${marks})`, ...ids),
       all<BackupRow>(`SELECT * FROM progress_backups WHERE user_id IN (${marks})`, ...ids),
       all<BackupRow>(`SELECT * FROM evidence_backups WHERE user_id IN (${marks})`, ...ids),
       all<{ email: string }>("SELECT email FROM admins"),
       all<{ user_id: string }>(`SELECT user_id FROM apple_tokens WHERE user_id IN (${marks})`, ...ids),
+      all<{ user_id: string; created_at: number }>(`SELECT user_id, created_at FROM pro_grants WHERE user_id IN (${marks})`, ...ids),
     ]);
     const adminSet = new Set(admins.map((a) => a.email));
     return users.map((u) => {
       const b = backs.find((x) => x.user_id === u.id), e = evs.find((x) => x.user_id === u.id);
       return { ...u, admin: adminSet.has(u.email), appleKept: apples.some((x) => x.user_id === u.id), lastSeenAt: accs.find((x) => x.user_id === u.id)?.last_seen_at ?? null,
+               proSince: pros.find((x) => x.user_id === u.id)?.created_at ?? null,
                backup: b ? { rev: b.rev, bytes: b.bytes, updatedAt: b.updated_at, device: b.device, summary: summarize(b.data) } : null,
                evidence: e ? { rev: e.rev, bytes: e.bytes, updatedAt: e.updated_at, device: e.device, summary: summarizeEvidence(e.data) } : null };
     });
@@ -424,6 +433,26 @@ export async function accountRoutes(app: FastifyInstance) {
       await setBanned(id, b.data.banned);
       await audit(me.actor, b.data.banned ? "account.ban" : "account.unban", id, u.email);
       return (await decorate([(await getUser(id))!]))[0];
+    } catch (e) { return authFail(reply, e); }
+  });
+
+  /* Pro given to any account, or taken back; a purchase is not touched */
+  app.post("/users/:id/pro", async (req, reply) => {
+    if (!accountsOn()) return off(reply);
+    const id = (req.params as { id: string }).id;
+    const b = z.object({ pro: z.boolean() }).safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: "Geçersiz istek" });
+    const me = callerOf(req);
+    try {
+      const u = await getUser(id);
+      if (!u) return reply.code(404).send({ error: "Böyle bir hesap yok." });
+      await tx(async () => {
+        const r = b.data.pro
+          ? await run("INSERT INTO pro_grants(user_id, created_at) VALUES(?, ?) ON CONFLICT(user_id) DO NOTHING", id, Date.now())
+          : await run("DELETE FROM pro_grants WHERE user_id = ?", id);
+        if (r.changes) await audit(me.actor, b.data.pro ? "account.pro" : "account.unpro", id, u.email);
+      });
+      return (await decorate([u]))[0];
     } catch (e) { return authFail(reply, e); }
   });
 

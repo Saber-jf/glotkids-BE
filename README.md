@@ -95,8 +95,8 @@ Ayrıntı ve Supabase projesinin kurulumu: [`../loplop/docs/HESAPLAR.md`](../lop
 - **Uçlar:**
   - herkese açık: `GET /api/app/auth`;
   - ebeveynin kendi hesabı: `GET/DELETE /api/me`, `GET/PUT /api/me/progress` (sürümlü; eski sürümden yazım 409 alır, şimdiki yedekle birlikte);
-  - panel: `GET /api/auth/me`, `GET/POST /api/admins`, `DELETE /api/admins/:email`, `GET /api/users[?q=&page=]`, `GET/DELETE /api/users/:id`, `POST /api/users/:id/ban`, `DELETE /api/users/:id/progress`, `GET /api/audit`.
-- **Tablolar (göç 4):** `admins`, `accounts`, `progress_backups`, `audit`.
+  - panel: `GET /api/auth/me`, `GET/POST /api/admins`, `DELETE /api/admins/:email`, `GET /api/users[?q=&page=]`, `GET/DELETE /api/users/:id`, `POST /api/users/:id/ban`, `POST /api/users/:id/pro` (`{ pro: true | false }`), `DELETE /api/users/:id/progress`, `GET /api/audit`.
+- **Tablolar (göç 4):** `admins`, `accounts`, `progress_backups`, `audit`. Göç 10: `pro_grants` (panelden verilen Pro; uygulama `GET /api/me` → `pro` ile okur, satın alma RevenueCat'tedir).
 - **Proje yokken denemek:** `npm run auth:fake` sahte Supabase'i açar ve `.env` satırlarını yazar.
 
 ## Açılış sırası

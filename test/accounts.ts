@@ -293,6 +293,28 @@ section("5 · kullanıcı yönetimi");
   ok("engelli hesap kod alamaz", otp.status === 400);
   const unban = await j("POST", `/api/users/${parentId}/ban`, boss, { banned: false });
   ok("engel kalkar", unban.status === 200 && unban.body.bannedUntil === null);
+  /* Pro from the panel (2026-12-24) */
+  ok("başta Pro değil: listede de uygulamada da", anne.proSince === null && (await j("GET", "/api/me", parent)).body.pro === false);
+  ok("ebeveyn kendine Pro veremez (403)", (await j("POST", `/api/users/${parentId}/pro`, parent, { pro: true })).status === 403
+     && (await j("GET", "/api/me", parent)).body.pro === false);
+  const pro = await j("POST", `/api/users/${parentId}/pro`, boss, { pro: true });
+  ok("panelden Pro yapılır; uygulama /api/me'de görür", pro.status === 200 && pro.body.proSince > 0
+     && (await j("GET", "/api/me", parent)).body.pro === true);
+  const again = await j("POST", `/api/users/${parentId}/pro`, boss, { pro: true });
+  const proLog = (await j("GET", `/api/users/${parentId}`, boss)).body;
+  ok("ikinci kez: tarih değişmez, kayda bir kez yazılır", again.body.proSince === pro.body.proSince && proLog.proSince === pro.body.proSince
+     && proLog.events.filter((e: { action: string }) => e.action === "account.pro").length === 1);
+  const unpro = await j("POST", `/api/users/${parentId}/pro`, boss, { pro: false });
+  ok("Pro geri alınır", unpro.status === 200 && unpro.body.proSince === null && (await j("GET", "/api/me", parent)).body.pro === false);
+  ok("bozuk istek 400, olmayan hesap 404", (await j("POST", `/api/users/${parentId}/pro`, boss, {})).status === 400
+     && (await j("POST", "/api/users/00000000-0000-4000-8000-000000000000/pro", boss, { pro: true })).status === 404);
+  /* someone Supabase knows and this server has never seen */
+  const yeniId = (await fake.signIn("hic-acmadi@ornek.test"), [...fake.users.values()].find((u) => u.email === "hic-acmadi@ornek.test")!.id);
+  ok("sunucunun hiç görmediği hesap da Pro yapılır", (await j("POST", `/api/users/${yeniId}/pro`, boss, { pro: true })).body.proSince > 0
+     && !(await one("SELECT user_id FROM accounts WHERE user_id = ?", yeniId)));
+  await j("DELETE", `/api/users/${yeniId}`, boss);
+  ok("hesap silinince Pro kaydı da gider", !(await one("SELECT user_id FROM pro_grants WHERE user_id = ?", yeniId)));
+  await j("POST", `/api/users/${parentId}/pro`, boss, { pro: true });
   const bossId = [...fake.users.values()].find((u) => u.email === "boss@ornek.test")!.id;
   ok("kendini engelleyemez", (await j("POST", `/api/users/${bossId}/ban`, boss, { banned: true })).status === 400);
   const d = await j("GET", `/api/users/${parentId}`, boss);
@@ -331,7 +353,7 @@ section("7 · işlem kaydı");
   const a = await j("GET", "/api/audit", boss);
   const acts = a.body.map((e: { action: string; actor: string }) => `${e.actor}:${e.action}`);
   for (const want of ["ADMIN_EMAILS:admin.add", "boss@ornek.test:admin.add", "boss@ornek.test:admin.remove", "boss@ornek.test:account.ban",
-                      "boss@ornek.test:account.unban", "boss@ornek.test:progress.delete", "boss@ornek.test:account.delete", "silinmiş hesap:account.delete"])
+                      "boss@ornek.test:account.unban", "boss@ornek.test:account.pro", "boss@ornek.test:account.unpro", "boss@ornek.test:progress.delete", "boss@ornek.test:account.delete", "silinmiş hesap:account.delete"])
     ok(`kayıtta: ${want}`, acts.includes(want));
 }
 
